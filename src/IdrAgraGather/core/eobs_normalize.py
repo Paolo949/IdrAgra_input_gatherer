@@ -40,14 +40,8 @@ def normalize_eobs_files(
 
     raw, latitudes, longitudes, available_window = read_eobs_daily(paths, bbox, window)
     daily = _to_canonical_daily(raw, available_window)
-    for item in daily:
-        unavailable = [field for field in DAILY_FIELDS if not np.any(np.isfinite(item.values[field]))]
-        if unavailable:
-            raise ValueError(
-                f"E-OBS has no published {', '.join(unavailable)} data for {item.day}. "
-                "Running-year files can lag behind the current date."
-            )
-    valid_locations = _complete_location_mask(daily)
+    daily_location_masks = [_daily_location_mask(item) for item in daily]
+    valid_locations = _available_location_mask(daily)
     location_count = int(np.count_nonzero(valid_locations))
     if location_count == 0:
         raise ValueError(
@@ -61,18 +55,30 @@ def normalize_eobs_files(
             f"{window.start} to {window.end}; normalized the common available "
             f"interval {available_window.start} to {available_window.end}."
         )
+    complete_row_count = sum(int(np.count_nonzero(mask)) for mask in daily_location_masks)
+    possible_row_count = len(daily) * latitudes.size * longitudes.size
+    omitted_row_count = possible_row_count - complete_row_count
+    unavailable_day_count = sum(not np.any(mask) for mask in daily_location_masks)
+    if omitted_row_count:
+        warnings.append(
+            f"E-OBS omitted {omitted_row_count} incomplete point-day row(s); "
+            f"{unavailable_day_count} day(s) had no complete grid point."
+        )
     warnings.extend(
         (
             "E-OBS provides daily mean relative humidity only; rhmin_pct and "
             "rhmax_pct were estimated from RHmean, Tmin, and Tmax using a "
             "constant-actual-vapour-pressure approximation.",
-            "E-OBS is land-only; grid points with any missing requested daily value were excluded from the normalized layer.",
+            "E-OBS is land-only; incomplete daily rows were omitted, while each grid point's other complete dates were retained.",
         )
     )
     output = Path(output_root).resolve() / "weather" / OUTPUT_NAME
     output.parent.mkdir(parents=True, exist_ok=True)
     if on_status is not None:
-        on_status(f"Writing {len(daily)} daily rows for each of {location_count} complete E-OBS grid points.")
+        on_status(
+            f"Writing available daily rows for {location_count} E-OBS grid points "
+            f"across {len(daily)} calendar day(s)."
+        )
     write_daily_geopackage(
         output,
         latitudes,
@@ -96,6 +102,9 @@ def normalize_eobs_files(
             "wind_height_conversion": "FAO-56 logarithmic 10 m to 2 m",
             "radiation_conversion": "daily mean W/m2 multiplied by 0.0864",
             "humidity_extrema": "estimated from RHmean, Tmin, Tmax",
+            "missing_data_policy": "omit incomplete point-day rows and retain all other complete rows",
+            "complete_point_day_rows": complete_row_count,
+            "omitted_point_day_rows": omitted_row_count,
             "warnings": warnings,
         },
     )
@@ -239,14 +248,20 @@ def _to_canonical_daily(raw: dict[str, dict[date, np.ndarray]], window: DateWind
     return result
 
 
-def _complete_location_mask(daily: list[DailySlice]) -> np.ndarray:
-    first = next(iter(daily[0].values.values()))
+def _daily_location_mask(item: DailySlice) -> np.ndarray:
+    first = next(iter(item.values.values()))
     valid = np.ones(first.shape, dtype=bool)
-    for item in daily:
-        for field in DAILY_FIELDS:
-            valid &= np.isfinite(item.values[field])
+    for field in DAILY_FIELDS:
+        valid &= np.isfinite(item.values[field])
     return valid
 
+
+def _available_location_mask(daily: list[DailySlice]) -> np.ndarray:
+    first = next(iter(daily[0].values.values()))
+    valid = np.zeros(first.shape, dtype=bool)
+    for item in daily:
+        valid |= _daily_location_mask(item)
+    return valid
 
 def _saturation_vapour_pressure(temperature_c: np.ndarray) -> np.ndarray:
     return 0.6108 * np.exp(17.27 * temperature_c / (temperature_c + 237.3))

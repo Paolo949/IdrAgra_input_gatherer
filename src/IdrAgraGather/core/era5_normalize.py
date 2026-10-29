@@ -66,11 +66,17 @@ def normalize_era5_files(
 
     cube = read_era5_cube(paths)
     daily, warnings = aggregate_daily(cube, window, timezone_name=timezone_name)
+    valid_locations = _available_daily_locations(daily)
+    location_count = int(np.count_nonzero(valid_locations))
+    if location_count == 0:
+        raise ValueError("ERA5-Land has no grid point with a complete daily record in the requested interval")
+    complete_row_count = sum(int(np.count_nonzero(_daily_location_mask(item))) for item in daily)
+    possible_row_count = len(daily) * cube.latitudes.size * cube.longitudes.size
     output = Path(output_root).resolve() / "weather" / "weather_daily_points.gpkg"
     output.parent.mkdir(parents=True, exist_ok=True)
     if on_status is not None:
-        on_status(f"Writing {len(daily)} daily rows for each of {cube.latitudes.size * cube.longitudes.size} grid points.")
-    write_daily_geopackage(output, cube.latitudes, cube.longitudes, daily)
+        on_status(f"Writing available daily rows for {location_count} ERA5-Land grid points across {len(daily)} day(s).")
+    write_daily_geopackage(output, cube.latitudes, cube.longitudes, daily, valid_locations=valid_locations)
 
     Manifest(Path(output_root)).add_asset(
         output,
@@ -81,6 +87,9 @@ def normalize_era5_files(
         request={
             "timezone": timezone_name,
             "edge_policy": "nearest available hourly value",
+            "missing_data_policy": "omit the complete point-day row when any required hourly value is missing",
+            "complete_point_day_rows": complete_row_count,
+            "omitted_point_day_rows": possible_row_count - complete_row_count,
             "fields": list(DAILY_FIELDS),
             "warnings": warnings,
         },
@@ -88,7 +97,7 @@ def normalize_era5_files(
     return NormalizationResult(
         output,
         tuple(warnings),
-        cube.latitudes.size * cube.longitudes.size,
+        location_count,
         len(daily),
     )
 
@@ -107,10 +116,6 @@ def aggregate_daily(
     values: dict[str, np.ndarray] = {name: array[order] for name, array in cube.values.items()}
     if len(set(times)) != len(times):
         raise ValueError("ERA5 input contains duplicate valid_time values")
-    for previous, current in zip(times, times[1:]):
-        if current - previous != HOUR:
-            raise ValueError(f"ERA5 input has a non-hourly gap between {previous} and {current}")
-
     temperature_c = values["t2m"] - 273.15
     dewpoint_c = values["d2m"] - 273.15
     relative_humidity = _relative_humidity(temperature_c, dewpoint_c)
@@ -130,22 +135,33 @@ def aggregate_daily(
             accumulation_hours, times, time_index, current_day, "accumulated", warnings
         )
 
-        instant = np.asarray(instant_indices, dtype=int)
-        accumulated = np.asarray(accumulation_indices, dtype=int)
+        instant_temperature = _select_hours(temperature_c, instant_indices)
+        instant_humidity = _select_hours(relative_humidity, instant_indices)
+        instant_wind = _select_hours(wind2m, instant_indices)
+        accumulated_radiation = _select_hours(radiation, accumulation_indices)
+        accumulated_precipitation = _select_hours(precipitation, accumulation_indices)
         daily_values = {
-            "tmax_c": np.max(temperature_c[instant], axis=0),
-            "tmin_c": np.min(temperature_c[instant], axis=0),
-            "rhmax_pct": np.max(relative_humidity[instant], axis=0),
-            "rhmin_pct": np.min(relative_humidity[instant], axis=0),
-            "wind2m_m_s": np.mean(wind2m[instant], axis=0),
-            "solar_rad_mj_m2_day": np.sum(radiation[accumulated], axis=0) / 1_000_000.0,
-            "precip_mm": np.sum(precipitation[accumulated], axis=0) * 1_000.0,
+            "tmax_c": np.max(instant_temperature, axis=0),
+            "tmin_c": np.min(instant_temperature, axis=0),
+            "rhmax_pct": np.max(instant_humidity, axis=0),
+            "rhmin_pct": np.min(instant_humidity, axis=0),
+            "wind2m_m_s": np.mean(instant_wind, axis=0),
+            "solar_rad_mj_m2_day": np.sum(accumulated_radiation, axis=0) / 1_000_000.0,
+            "precip_mm": np.sum(accumulated_precipitation, axis=0) * 1_000.0,
         }
-        for field, array in daily_values.items():
-            if not np.all(np.isfinite(array)):
-                raise ValueError(f"non-finite {field} value on {current_day}")
+        complete = np.ones(cube.latitudes.shape + cube.longitudes.shape, dtype=bool)
+        for array in daily_values.values():
+            complete &= np.isfinite(array)
+        for array in daily_values.values():
+            array[~complete] = np.nan
         result.append(DailySlice(current_day, daily_values))
         current_day += timedelta(days=1)
+    omitted = sum(int(np.count_nonzero(~_daily_location_mask(item))) for item in result)
+    if omitted:
+        warnings.append(
+            f"ERA5-Land omitted {omitted} incomplete point-day row(s); a day is retained "
+            "for a grid point only when all required hourly data are available."
+        )
     return result, list(dict.fromkeys(warnings))
 
 
@@ -261,11 +277,14 @@ def write_daily_geopackage(
                 for column in range(len(longitudes)):
                     if (row, column) not in location_ids:
                         continue
+                    values = [float(item.values[field][row, column]) for field in DAILY_FIELDS]
+                    if not all(math.isfinite(value) for value in values):
+                        continue
                     feature = ogr.Feature(layer.GetLayerDefn())
                     feature.SetField("date", item.day.isoformat())
                     feature.SetField("location_id", location_ids[(row, column)])
-                    for field in DAILY_FIELDS:
-                        feature.SetField(field, float(item.values[field][row, column]))
+                    for field, value in zip(DAILY_FIELDS, values):
+                        feature.SetField(field, value)
                     geometry = ogr.Geometry(ogr.wkbPoint)
                     geometry.AddPoint_2D(float(longitudes[column]), float(latitudes[row]))
                     feature.SetGeometry(geometry)
@@ -313,8 +332,8 @@ def _validate_cube(cube: Era5Cube) -> None:
     for name in REQUIRED_VARIABLES:
         if cube.values[name].shape != expected_shape:
             raise ValueError(f"{name} has shape {cube.values[name].shape}, expected {expected_shape}")
-        if not np.all(np.isfinite(cube.values[name])):
-            raise ValueError(f"{name} contains missing or non-finite values")
+        if np.any(np.isinf(cube.values[name])):
+            raise ValueError(f"{name} contains infinite values")
 
 
 def _relative_humidity(temperature_c: np.ndarray, dewpoint_c: np.ndarray) -> np.ndarray:
@@ -332,7 +351,9 @@ def _deaccumulate_era5_land(
     increments = np.empty_like(values)
     increments[0] = np.nan
     for index in range(1, len(times)):
-        if times[index].hour == 1:
+        if times[index] - times[index - 1] != HOUR:
+            increments[index] = np.nan
+        elif times[index].hour == 1:
             increments[index] = values[index]
         else:
             increments[index] = values[index] - values[index - 1]
@@ -375,9 +396,10 @@ def _indices_with_edge_fill(
     day: date,
     kind: str,
     warnings: list[str],
-) -> list[int]:
-    indices: list[int] = []
+) -> list[int | None]:
+    indices: list[int | None] = []
     filled = 0
+    missing = 0
     for stamp in expected:
         index = time_index.get(stamp)
         if index is None:
@@ -386,9 +408,37 @@ def _indices_with_edge_fill(
             elif stamp > available[-1]:
                 index = len(available) - 1
             else:
-                raise ValueError(f"missing interior ERA5 hour {stamp.isoformat()}")
-            filled += 1
+                index = None
+                missing += 1
+            if index is not None:
+                filled += 1
         indices.append(index)
     if filled:
         warnings.append(f"{day}: filled {filled} missing edge {kind} hour(s) from the nearest available hour.")
+    if missing:
+        warnings.append(f"{day}: omitted point-day rows affected by {missing} missing interior {kind} hour(s).")
     return indices
+
+
+def _select_hours(values: np.ndarray, indices: list[int | None]) -> np.ndarray:
+    selected = np.full((len(indices), *values.shape[1:]), np.nan, dtype=np.float64)
+    for target, source in enumerate(indices):
+        if source is not None:
+            selected[target] = values[source]
+    return selected
+
+
+def _daily_location_mask(item: DailySlice) -> np.ndarray:
+    first = next(iter(item.values.values()))
+    complete = np.ones(first.shape, dtype=bool)
+    for field in DAILY_FIELDS:
+        complete &= np.isfinite(item.values[field])
+    return complete
+
+
+def _available_daily_locations(daily: list[DailySlice]) -> np.ndarray:
+    first = next(iter(daily[0].values.values()))
+    available = np.zeros(first.shape, dtype=bool)
+    for item in daily:
+        available |= _daily_location_mask(item)
+    return available

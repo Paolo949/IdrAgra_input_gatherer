@@ -6,7 +6,8 @@ import numpy as np
 from IdrAgraGather.core.eobs_normalize import (
     RADIATION_W_M2_TO_MJ_M2_DAY,
     _common_date_window,
-    _complete_location_mask,
+    _available_location_mask,
+    _daily_location_mask,
     _spatial_indices,
     _to_canonical_daily,
     _read_subset,
@@ -76,7 +77,7 @@ class EobsNormalizeTests(unittest.TestCase):
         self.assertEqual(values["precip_mm"][0, 0], 4.5)
         self.assertGreater(values["rhmax_pct"][0, 0], values["rhmin_pct"][0, 0])
 
-    def test_any_missing_daily_field_excludes_the_location(self):
+    def test_any_missing_daily_field_excludes_only_that_daily_row(self):
         day = date(2025, 7, 1)
         raw = {
             "tn": {day: np.array([[10.0, 10.0]])},
@@ -88,8 +89,31 @@ class EobsNormalizeTests(unittest.TestCase):
         }
         daily = _to_canonical_daily(raw, DateWindow(day, day))
         np.testing.assert_array_equal(
-            _complete_location_mask(daily), np.array([[True, False]])
+            _available_location_mask(daily), np.array([[True, False]])
         )
+
+    def test_location_with_later_availability_retains_its_complete_dates(self):
+        first = date(2025, 7, 1)
+        second = date(2025, 7, 2)
+        raw = {
+            name: {
+                first: np.array([[1.0, np.nan]]),
+                second: np.array([[1.0, 1.0]]),
+            }
+            for name in VARIABLES
+        }
+        raw["tn"][first][0, 0] = raw["tn"][second][0, 0] = 10.0
+        raw["tx"][first][0, 0] = raw["tx"][second][0, 0] = 20.0
+        raw["hu"][first][0, 0] = raw["hu"][second][0, 0] = 60.0
+        raw["tn"][second][0, 1] = 10.0
+        raw["tx"][second][0, 1] = 20.0
+        raw["hu"][second][0, 1] = 60.0
+
+        daily = _to_canonical_daily(raw, DateWindow(first, second))
+
+        np.testing.assert_array_equal(_available_location_mask(daily), np.array([[True, True]]))
+        np.testing.assert_array_equal(_daily_location_mask(daily[0]), np.array([[True, False]]))
+        np.testing.assert_array_equal(_daily_location_mask(daily[1]), np.array([[True, True]]))
 
     def test_small_aoi_selects_outward_grid_coverage(self):
         rows, columns = _spatial_indices(
