@@ -59,11 +59,21 @@ def normalize_soilgrids_files(
     if on_status is not None:
         on_status(f"Reading {len(paths)} SoilGrids coverage(s).")
     raw, masks, geotransform, projection = _read_rasters(paths)
+    aoi_path = Path(output_root).resolve() / "aoi.geojson"
+    classification_mask = None
+    if bbox is not None:
+        classification_mask = _aoi_raster_mask(
+            aoi_path,
+            raw[next(iter(raw))].shape,
+            geotransform,
+            projection,
+        )
     normalized = normalize_soilgrids_arrays(
         raw,
         masks,
         max_classes=max_classes,
         fill_nodata=fill_nodata,
+        classification_mask=classification_mask,
     )
     output = Path(output_root).resolve() / "soil" / OUTPUT_NAME
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -79,7 +89,7 @@ def normalize_soilgrids_files(
         geotransform,
         projection,
         bbox=bbox,
-        aoi_path=Path(output_root).resolve() / "aoi.geojson",
+        aoi_path=aoi_path,
     )
 
     Manifest(Path(output_root)).add_asset(
@@ -139,6 +149,7 @@ def normalize_soilgrids_arrays(
     *,
     max_classes: int = DEFAULT_MAX_CLASSES,
     fill_nodata: bool = True,
+    classification_mask: np.ndarray | None = None,
 ) -> NormalizedSoilGrid:
     if isinstance(max_classes, bool) or int(max_classes) != max_classes:
         raise ValueError("maximum soil classes must be an integer")
@@ -155,6 +166,14 @@ def normalize_soilgrids_arrays(
     if len(shape) != 2 or 0 in shape:
         raise ValueError("SoilGrids arrays must be non-empty two-dimensional rasters")
     valid = np.ones(shape, dtype=bool)
+    domain = np.ones(shape, dtype=bool)
+    if classification_mask is not None:
+        domain = np.asarray(classification_mask, dtype=bool)
+        if domain.shape != shape:
+            raise ValueError("soil classification mask does not match the raster grid")
+        if not np.any(domain):
+            raise ValueError("the selected AOI does not overlap any SoilGrids cells")
+        valid &= domain
     arrays: dict[tuple[str, str], np.ndarray] = {}
     for key in expected:
         array = np.asarray(raw[key], dtype=np.float64)
@@ -212,8 +231,8 @@ def normalize_soilgrids_arrays(
     zones = zones.reshape(shape)
     filled_nodata_cells = 0
     if fill_nodata:
-        zones, filled_nodata_cells = _fill_nodata_cells(zones)
-    output_mask = zones > 0
+        zones, filled_nodata_cells = _fill_nodata_cells(zones, domain)
+    output_mask = domain & (zones > 0)
     return NormalizedSoilGrid(
         tuple(fields),
         profiles,
@@ -303,10 +322,16 @@ def _profile_fields() -> tuple[str, ...]:
 
 
 # Fill every zero cell from the nearest four-connected soil class.
-def _fill_nodata_cells(zone_ids: np.ndarray) -> tuple[np.ndarray, int]:
+def _fill_nodata_cells(
+    zone_ids: np.ndarray,
+    domain_mask: np.ndarray | None = None,
+) -> tuple[np.ndarray, int]:
     if zone_ids.ndim != 2:
         raise ValueError("soil class zones must be a two-dimensional raster")
-    remaining = zone_ids == 0
+    domain = np.ones(zone_ids.shape, dtype=bool) if domain_mask is None else np.asarray(domain_mask, dtype=bool)
+    if domain.shape != zone_ids.shape:
+        raise ValueError("soil fill domain does not match the class raster")
+    remaining = (zone_ids == 0) & domain
     if not np.any(remaining):
         return zone_ids.copy(), 0
     fill_count = int(np.count_nonzero(remaining))
@@ -324,6 +349,39 @@ def _fill_nodata_cells(zone_ids: np.ndarray) -> tuple[np.ndarray, int]:
         filled[assign] = candidates[assign]
         remaining[assign] = False
     return filled, fill_count
+
+
+# Rasterize the exact saved AOI before clustering.  ALL_TOUCHED retains every
+# source cell with positive AOI coverage; the vector clip still supplies the
+# exact output boundary.
+def _aoi_raster_mask(path, shape, geotransform, projection):
+    try:
+        from osgeo import gdal, ogr, osr
+    except ImportError as exc:
+        raise RuntimeError("SoilGrids normalization requires GDAL/OGR in QGIS") from exc
+
+    spatial_reference = osr.SpatialReference()
+    if projection:
+        spatial_reference.ImportFromWkt(projection)
+    geometry = aoi_geometry(path, spatial_reference, ogr, osr)
+    raster = gdal.GetDriverByName("MEM").Create("", shape[1], shape[0], 1, gdal.GDT_Byte)
+    raster.SetGeoTransform(geotransform)
+    raster.SetProjection(projection)
+    band = raster.GetRasterBand(1)
+    band.Fill(0)
+    vector_driver = ogr.GetDriverByName("MEM") or ogr.GetDriverByName("Memory")
+    vectors = vector_driver.CreateDataSource("")
+    layer = vectors.CreateLayer("aoi", spatial_reference, ogr.wkbPolygon)
+    feature = ogr.Feature(layer.GetLayerDefn())
+    feature.SetGeometry(geometry)
+    layer.CreateFeature(feature)
+    feature = None
+    if gdal.RasterizeLayer(raster, [1], layer, burn_values=[1], options=["ALL_TOUCHED=TRUE"]) != 0:
+        raise RuntimeError("GDAL failed to rasterize the selected AOI")
+    mask = np.asarray(band.ReadAsArray(), dtype=bool)
+    vectors = None
+    raster = None
+    return mask
 
 
 def _read_rasters(paths: tuple[Path, ...]):

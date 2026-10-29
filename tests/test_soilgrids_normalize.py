@@ -91,6 +91,23 @@ class SoilGridsNormalizeTests(unittest.TestCase):
         self.assertEqual(result.filled_nodata_cells, 0)
         self.assertEqual(result.zone_ids[1, 1], 0)
 
+    def test_classification_mask_selects_classes_only_inside_the_aoi(self):
+        raw = complete_arrays((1, 4))
+        raw[(DEPTHS[0], "sand")][0] = [200.0, 300.0, 400.0, 500.0]
+        inside = np.array([[False, False, True, True]])
+
+        result = normalize_soilgrids_arrays(
+            raw,
+            max_classes=2,
+            classification_mask=inside,
+        )
+
+        self.assertEqual(result.exact_profile_count, 2)
+        self.assertEqual(len(result.profiles), 2)
+        self.assertEqual(set(np.unique(result.zone_ids[inside])), {1, 2})
+        self.assertTrue(np.all(result.zone_ids[~inside] == 0))
+        self.assertEqual(result.filled_nodata_cells, 0)
+
     def test_gdal_pipeline_writes_polygon_profiles(self):
         try:
             from osgeo import gdal, ogr, osr
