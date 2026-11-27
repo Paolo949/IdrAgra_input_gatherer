@@ -48,7 +48,14 @@ def fetch(
             import cdsapi
         except ImportError as exc:
             raise RuntimeError(
-                "ERA5 fetching requires the cdsapi package in QGIS and a configured %USERPROFILE%\\.cdsapirc file"
+                "QGIS cannot find the Python package required for ERA5-Land downloads (cdsapi).\n\n"
+                "To install it on Windows:\n"
+                "1. Close QGIS.\n"
+                "2. Open the OSGeo4W Shell installed with QGIS.\n"
+                "3. Run: python -m pip install --user \"cdsapi>=0.7\"\n"
+                "4. Restart QGIS and try again.\n\n"
+                "You must also configure your CDS API key in %USERPROFILE%\\.cdsapirc. "
+                "See the ERA5 setup section in the repo's README for the complete instructions (https://github.com/Paolo949/IdrAgra_input_gatherer)."
             ) from exc
         callback = _cds_log_callback(on_status)
         client = cdsapi.Client(

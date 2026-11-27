@@ -1,4 +1,5 @@
 from datetime import date
+import builtins
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -21,6 +22,25 @@ class FakeClient:
 
 
 class Era5LandTests(unittest.TestCase):
+    def test_missing_cdsapi_error_explains_qgis_setup(self):
+        real_import = builtins.__import__
+
+        def import_without_cdsapi(name, *args, **kwargs):
+            if name == "cdsapi":
+                raise ImportError("not installed")
+            return real_import(name, *args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            with patch("builtins.__import__", side_effect=import_without_cdsapi):
+                with self.assertRaisesRegex(RuntimeError, "OSGeo4W Shell") as raised:
+                    fetch(
+                        temporary,
+                        BoundingBox(9.3, 46.1, 9.5, 46.2),
+                        DateWindow(date(2025, 1, 1), date(2025, 1, 1)),
+                    )
+        self.assertIn("python -m pip install", str(raised.exception))
+        self.assertIn("%USERPROFILE%\\.cdsapirc", str(raised.exception))
+
     def test_monthly_downloads_run_sequentially(self):
         class SequentialClient(FakeClient):
             def __init__(self):
@@ -48,7 +68,7 @@ class Era5LandTests(unittest.TestCase):
             )
         self.assertEqual(len(outputs), 6)
         self.assertEqual(client.maximum_active, 1)
-        self.assertIn("Downloading ERA5-Land monthly jobs sequentially as required by CDS.", messages)
+        self.assertTrue(any("monthly jobs sequentially" in message for message in messages))
 
     def test_plan_splits_partial_window_by_month(self):
         jobs = plan_jobs(

@@ -76,8 +76,37 @@ after files are changed outside QGIS. The output-loading checkbox applies only
 to outputs returned by the action that has just completed; it does not scan and
 load every pre-existing file in the staging folder.
 
-ERA5 download mode requires `cdsapi` in QGIS's Python environment and valid CDS
-credentials. E-OBS does not require credentials. It uses GDAL HTTP range reads
+### One-time ERA5-Land setup on Windows
+
+ERA5 download mode requires the `cdsapi` Python package and a personal Climate
+Data Store API key. Complete these steps once:
+
+1. Create a free account at <https://cds.climate.copernicus.eu/> and sign in.
+2. Open the ERA5-Land hourly dataset page and accept its licence/terms. API
+   downloads cannot start until the terms for that dataset have been accepted.
+3. Open <https://cds.climate.copernicus.eu/profile?tab=profile>. Under **API key**,
+   copy the two lines shown for the `.cdsapirc` file. Do not share the key.
+4. In Windows File Explorer, enter `%USERPROFILE%` in the address bar. Create a
+   plain-text file named `.cdsapirc` there and paste the two copied lines into it.
+   Make sure Windows has not silently named it `.cdsapirc.txt`.
+5. Close QGIS. Open the **OSGeo4W Shell** installed with QGIS and run:
+
+       python -m pip install --user "cdsapi>=0.7"
+
+NOTE: if you have multiple QGIS version installed, to install cdsapi in the correct environment, you can also do it from command prompt pointing at the python.exe found in the desired version file's:
+
+        "C:\Program Files\QGIS 3.xx.x\apps\Python312\python.exe" -m pip install --user "cdsapi>=0.7"
+
+6. Restart QGIS and retry the ERA5-Land acquisition.
+
+
+
+Installing `cdsapi` into an unrelated system Python or Anaconda environment is
+not sufficient: the package must be visible to the Python environment used by
+QGIS. The official setup instructions are at
+<https://cds.climate.copernicus.eu/en/how-to-api>.
+
+E-OBS does not require credentials. It uses GDAL HTTP range reads
 to save only the requested AOI/date subset from the much larger official
 NetCDF files, and requires confirmation of the E-OBS non-commercial-use terms.
 Copernicus DEM download requires a free CDSE account and a Sentinel Hub OAuth
