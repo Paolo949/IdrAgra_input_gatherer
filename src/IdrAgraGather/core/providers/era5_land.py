@@ -1,5 +1,4 @@
 import calendar
-from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 from dataclasses import dataclass
 from datetime import date
@@ -21,7 +20,6 @@ VARIABLES = (
 )
 TIMES = tuple(f"{hour:02d}:00" for hour in range(24))
 GRID_DEGREES = 0.1
-MAX_PARALLEL_REQUESTS = 6
 STAGED_RELATIVE_DIRECTORY = Path("raw/weather/era5_land")
 
 
@@ -104,30 +102,22 @@ def fetch(
             continue
         pending.append((index, job, destination))
 
-    worker_count = min(MAX_PARALLEL_REQUESTS, len(pending))
-    if worker_count:
-        if on_status is not None and worker_count > 1:
-            on_status(f"Submitting up to {worker_count} ERA5-Land monthly jobs concurrently.")
-        with ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="era5") as executor:
-            futures = {
-                executor.submit(_download_job, client, job, destination, is_cancelled, on_status): (index, job, destination)
-                for index, job, destination in pending
-            }
-            for future in as_completed(futures):
-                index, job, destination = futures[future]
-                if not future.result():
-                    continue
-                outputs[index] = destination
-                manifest.add_asset(
-                    destination,
-                    category="weather",
-                    provider="copernicus-cds",
-                    dataset=DATASET,
-                    source="https://cds.climate.copernicus.eu/",
-                    request=job.request,
-                )
-                if on_progress is not None:
-                    on_progress(len(outputs), len(jobs), destination)
+    if pending and on_status is not None:
+        on_status("Downloading ERA5-Land monthly jobs sequentially ...")
+    for index, job, destination in pending:
+        if not _download_job(client, job, destination, is_cancelled, on_status):
+            break
+        outputs[index] = destination
+        manifest.add_asset(
+            destination,
+            category="weather",
+            provider="copernicus-cds",
+            dataset=DATASET,
+            source="https://cds.climate.copernicus.eu/",
+            request=job.request,
+        )
+        if on_progress is not None:
+            on_progress(len(outputs), len(jobs), destination)
     ordered_outputs = [outputs[index] for index in sorted(outputs)]
     if len(ordered_outputs) == len(jobs):
         current_outputs = set(ordered_outputs)
